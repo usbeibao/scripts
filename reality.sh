@@ -714,7 +714,7 @@ EOF
 install() {
   apt clean all
   apt update -y
-  apt install sudo wget vim unzip tar net-tools dnsutils mtr mlocate xz-utils openssl libssl-dev gcc g++ -y
+  apt install sudo wget vim unzip tar net-tools bind9-dnsutils mtr plocate xz-utils openssl libssl-dev gcc g++ -y
 
   echo “”
   coloredEcho $BLUE " 安装nginx..."
