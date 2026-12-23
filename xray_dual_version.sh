@@ -40,20 +40,20 @@ interactive=false
 if [[ -z "$action" ]]; then
     interactive=true
     echo "Xray 双版本管理"
-    echo "1) 将 xray 切换到固定版本 $old_ver"
+    echo "1) 首次安装 xray（指定版本或最新版）"
     echo "2) 安装 xray-new $new_ver"
     echo "3) 将 xray 切换到 $old_ver 并安装 xray-new"
-    echo "4) 升级到官方最新正式版（选择 xray 或 xray-new）"
-    echo "5) 首次安装 xray（指定版本或最新版）"
+    echo "4) 将 xray 切换到固定版本 $old_ver"
+    echo "5) 升级到官方最新正式版（选择 xray 或 xray-new）"
     echo "0) 退出"
     while true; do
         read -r -p "请选择 [0-5]：" choice || exit 0
         case "$choice" in
-            1) action=--upgrade-xray; break ;;
+            1) action=--install-xray; break ;;
             2) action=--install-new-only; break ;;
             3) action=--install-new; break ;;
-            4) action=--upgrade-latest; break ;;
-            5) action=--install-xray; break ;;
+            4) action=--upgrade-xray; break ;;
+            5) action=--upgrade-latest; break ;;
             0) exit 0 ;;
             *) echo "请输入 0 到 5 之间的数字。" ;;
         esac
@@ -79,7 +79,7 @@ esac
 
 if [[ $action == --install-xray ]]; then
     if [[ -x "$old_bin" ]]; then
-        echo "xray 已安装。需要更新版本时请选择 1 或 4。"
+        echo "xray 已安装。需要更新版本时请选择 4 或 5。"
         exit 0
     fi
     [[ ! -e "$old_bin" && ! -L "$old_bin" ]] || die "$old_bin 已存在但无法执行，请检查该文件。"
@@ -104,7 +104,7 @@ else
     if [[ $instance == xray-new ]]; then
         [[ -x "$new_bin" && -f "$new_conf/config.json" ]] || die "找不到 xray-new 的程序或配置，请先安装第二实例。"
     else
-        [[ -x "$old_bin" && -d "$old_conf" ]] || die "找不到已有的 xray 程序或配置目录，可用选项 5 首次安装。"
+        [[ -x "$old_bin" && -d "$old_conf" ]] || die "找不到已有的 xray 程序或配置目录，可用选项 1 首次安装。"
     fi
     [[ $(systemctl show -p LoadState --value "$instance.service") == loaded ]] || die "未找到可用的 $instance.service。"
 fi
@@ -307,10 +307,44 @@ upgrade_instance() {
     die "已恢复原程序，但服务仍未就绪。请查看 journalctl -u $svc。"
 }
 
+ensure_geo() (
+    local dir=$1 name file tmp digest
+    local base=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+    local -a missing=()
+    [[ $dir == /* ]] || die "Geo 目录必须为绝对路径。"
+    for name in geoip.dat geosite.dat; do
+        if [[ -e "$dir/$name" || -L "$dir/$name" ]]; then
+            [[ -f "$dir/$name" && -r "$dir/$name" && -s "$dir/$name" ]] ||
+                die "已有 Geo 文件无效，请检查文件或软链接：$dir/$name"
+        else
+            missing+=("$name")
+        fi
+    done
+    echo "Geo 目录：$dir"
+    (( ${#missing[@]} )) || return 0
+    (umask 022; mkdir -p -- "$dir")
+    tmp=$(mktemp -d "$dir/.geo.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    for name in "${missing[@]}"; do
+        echo "从 Loyalsoldier 下载 $name"
+        for file in "$name" "$name.sha256sum"; do
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 180 \
+                "$base/$file" -o "$tmp/$file" || die "下载 $file 失败，请检查 GitHub 连接后重试。"
+        done
+        digest=$(awk 'NR==1 {print $1}' "$tmp/$name.sha256sum")
+        [[ $digest =~ ^[[:xdigit:]]{64}$ && -s "$tmp/$name" ]] || die "$name 或校验文件无效。"
+        printf '%s  %s\n' "$digest" "$tmp/$name" | sha256sum -c - || die "$name SHA-256 校验失败。"
+        chmod 0644 "$tmp/$name"
+    done
+    for name in "${missing[@]}"; do
+        ln -T -- "$tmp/$name" "$dir/$name"
+    done
+)
+
 install_xray() (
     # 在取得锁之后再次检查，兼容另一次安装刚刚完成的情况。
     if [[ -x "$old_bin" ]]; then
-        echo "xray 已安装。需要更新版本时请选择 1 或 4。"
+        echo "xray 已安装。需要更新版本时请选择 4 或 5。"
         return
     fi
     [[ ! -e "$old_bin" && ! -L "$old_bin" ]] || die "$old_bin 已存在，请检查该文件。"
@@ -330,6 +364,9 @@ install_xray() (
     echo "首次安装 xray $target_version"
     download_core "$target_version" "$stage/xray" "$asset_sha"
 
+    assets=$old_geo
+    if ! "$create_unit"; then assets=$(geo_for_service xray.service 0); fi
+    ensure_geo "$assets"
     created=()
     own_dir=false
     installed_unit=false
@@ -383,7 +420,7 @@ EOF
         echo "使用已有 xray.service，可用 systemctl cat xray 查看配置。"
     fi
     echo "xray $target_version 已安装到 $old_bin。"
-    echo "将自己的配置放入 $old_conf，准备好配置引用的 Geo 数据，校验通过后执行 systemctl start xray。"
+    echo "将自己的配置放入 $old_conf，校验通过后执行 systemctl start xray。"
 )
 
 # 首次创建第二实例。
@@ -405,10 +442,6 @@ install_new() (
     for name in geoip.dat geosite.dat; do
         if [[ -e "$new_geo/$name" || -L "$new_geo/$name" ]]; then assets=$new_geo; fi
     done
-    for name in geoip.dat geosite.dat; do
-        [[ -r "$assets/$name" && -s "$assets/$name" ]] || die "第三方数据缺失或不可读：$assets/$name"
-    done
-
     python3 - "$old_conf/config.json" "$stage/config.json" "${XRAY_PORT_OFFSET:-2000}" <<'PY'
 import json, subprocess, sys
 
@@ -439,6 +472,7 @@ with open(output, "w") as f:
     json.dump(config, f, indent=2, ensure_ascii=False)
     f.write("\n")
 PY
+    ensure_geo "$assets"
     download_core "$new_ver" "$stage/xray-new"
     XRAY_LOCATION_ASSET="$assets" "$stage/xray-new" run -test -config "$stage/config.json"
     asset_setting=$(python3 -c 'import json, sys; print(json.dumps("XRAY_LOCATION_ASSET=" + sys.argv[1].replace("%", "%%"), ensure_ascii=False))' "$assets")
