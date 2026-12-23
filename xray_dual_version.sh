@@ -17,15 +17,20 @@ unit=/etc/systemd/system/xray-new.service
 die() { echo "$*" >&2; exit 1; }
 action=${1:-}
 instance=xray
+install_version=latest
 case "$action" in
     -h|--help)
         echo "用法：sudo bash $0 [--upgrade-xray|--install-new|--install-new-only]"
         echo "      sudo bash $0 --upgrade-latest {xray|xray-new}"
+        echo "      sudo bash $0 --install-xray [版本号|latest]"
         echo "不带参数打开菜单。--install-new 依次切换主实例到 $old_ver 并安装第二实例。"
         exit 0 ;;
     --upgrade-latest)
         [[ $# == 2 && ( $2 == xray || $2 == xray-new ) ]] || die "请在 --upgrade-latest 后指定 xray 或 xray-new。"
         instance=$2 ;;
+    --install-xray)
+        (( $# <= 2 )) || die "用法：sudo bash $0 --install-xray [版本号|latest]"
+        install_version=${2:-latest} ;;
     ''|--upgrade-xray|--install-new|--install-new-only)
         (( $# <= 1 )) || die "参数过多，请查看 --help。" ;;
     *) die "未知参数：$1" ;;
@@ -39,16 +44,18 @@ if [[ -z "$action" ]]; then
     echo "2) 安装 xray-new $new_ver"
     echo "3) 将 xray 切换到 $old_ver 并安装 xray-new"
     echo "4) 升级到官方最新正式版（选择 xray 或 xray-new）"
+    echo "5) 首次安装 xray（指定版本或最新版）"
     echo "0) 退出"
     while true; do
-        read -r -p "请选择 [0-4]：" choice || exit 0
+        read -r -p "请选择 [0-5]：" choice || exit 0
         case "$choice" in
             1) action=--upgrade-xray; break ;;
             2) action=--install-new-only; break ;;
             3) action=--install-new; break ;;
             4) action=--upgrade-latest; break ;;
+            5) action=--install-xray; break ;;
             0) exit 0 ;;
-            *) echo "请输入 0 到 4 之间的数字。" ;;
+            *) echo "请输入 0 到 5 之间的数字。" ;;
         esac
     done
     if [[ $action == --upgrade-latest ]]; then
@@ -64,17 +71,43 @@ if [[ -z "$action" ]]; then
         done
     fi
 fi
-if [[ $instance == xray-new ]]; then
-    [[ -x "$new_bin" && -f "$new_conf/config.json" ]] || die "找不到 xray-new 的程序或配置，请先安装第二实例。"
-else
-    [[ -x "$old_bin" && -d "$old_conf" ]] || die "找不到已有的 xray 程序或配置目录。"
-fi
-[[ $(systemctl show -p LoadState --value "$instance.service") == loaded ]] || die "未找到可用的 $instance.service。"
 case "$(uname -m)" in
     x86_64|amd64) arch=64 ;;
     aarch64|arm64) arch=arm64-v8a ;;
     *) die "仅支持 Linux x86_64 / ARM64。" ;;
 esac
+
+if [[ $action == --install-xray ]]; then
+    if [[ -x "$old_bin" ]]; then
+        echo "xray 已安装。需要更新版本时请选择 1 或 4。"
+        exit 0
+    fi
+    [[ ! -e "$old_bin" && ! -L "$old_bin" ]] || die "$old_bin 已存在但无法执行，请检查该文件。"
+    [[ -d /run/systemd/system ]] || die "首次安装需要运行中的 systemd。"
+    if "$interactive"; then
+        read -r -p "安装版本 [latest]（例如 25.10.15，回车安装最新正式版）：" install_version || exit 0
+        install_version=${install_version:-latest}
+    fi
+    install_version=${install_version#v}
+    [[ $install_version == latest || $install_version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || die "版本号格式错误，例如 25.10.15 或 latest。"
+    missing_dependencies=false
+    for cmd in curl unzip python3 sha256sum flock; do
+        if ! command -v "$cmd" >/dev/null; then missing_dependencies=true; fi
+    done
+    if "$missing_dependencies" || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        command -v apt-get >/dev/null || die "请先安装 curl、unzip、python3、coreutils、util-linux 和 ca-certificates。"
+        apt-get update
+        apt-get install -y ca-certificates curl unzip python3 coreutils util-linux
+    fi
+    mkdir -p "$bindir"
+else
+    if [[ $instance == xray-new ]]; then
+        [[ -x "$new_bin" && -f "$new_conf/config.json" ]] || die "找不到 xray-new 的程序或配置，请先安装第二实例。"
+    else
+        [[ -x "$old_bin" && -d "$old_conf" ]] || die "找不到已有的 xray 程序或配置目录，可用选项 5 首次安装。"
+    fi
+    [[ $(systemctl show -p LoadState --value "$instance.service") == loaded ]] || die "未找到可用的 $instance.service。"
+fi
 
 exec 9>>/run/xray-dual-version.lock
 flock -n 9 || die "已有另一个升级进程在运行。"
@@ -83,17 +116,19 @@ trap 'rm -rf -- "$stage"' EXIT
 
 version_of() { "$1" version | awk 'NR == 1 && $1 == "Xray" {print $2}'; }
 
-latest_release() {
+release_details() {
+    local requested=${1:-latest} endpoint=latest
+    if [[ $requested != latest ]]; then endpoint="tags/v$requested"; fi
     curl -fLsS --retry 2 --connect-timeout 10 --max-time 30 \
         -H 'Accept: application/vnd.github+json' \
-        https://api.github.com/repos/XTLS/Xray-core/releases/latest \
-        -o "$stage/release.json" || die "无法查询 XTLS/Xray-core 最新正式版。"
-    python3 - "$stage/release.json" "Xray-linux-$arch.zip" <<'PY'
+        "https://api.github.com/repos/XTLS/Xray-core/releases/$endpoint" \
+        -o "$stage/release.json" || die "无法查询 XTLS/Xray-core 的发布版本 $requested。"
+    python3 - "$stage/release.json" "Xray-linux-$arch.zip" "$requested" <<'PY'
 import json
 import re
 import sys
 
-metadata, filename = sys.argv[1:]
+metadata, filename, requested = sys.argv[1:]
 try:
     with open(metadata, encoding="utf-8") as f:
         release = json.load(f)
@@ -105,12 +140,19 @@ if not isinstance(release, dict) or release.get("draft") is not False or release
 tag = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)", release.get("tag_name") or "")
 if not tag:
     sys.exit("无法识别官方版本标签。")
+if requested != "latest" and tag.group(1) != requested:
+    sys.exit("官方响应与指定版本不符。")
+assets = release.get("assets", [])
 for asset in release.get("assets", []):
     if asset.get("name") == filename and asset.get("state") == "uploaded":
         digest = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", asset.get("digest") or "")
-        if not digest:
-            sys.exit(f"官方发布信息中缺少 {filename} 的有效 SHA-256。")
-        print(tag.group(1), digest.group(1).lower())
+        if digest:
+            checksum = digest.group(1).lower()
+        elif any(item.get("name") == filename + ".dgst" and item.get("state") == "uploaded" for item in assets):
+            checksum = "dgst"
+        else:
+            sys.exit(f"官方发布信息中缺少 {filename} 的校验数据。")
+        print(tag.group(1), checksum)
         break
 else:
     sys.exit(f"官方发布中未找到 {filename}。")
@@ -131,6 +173,22 @@ download_core() {
     fi
     curl -fLsS --retry 2 --connect-timeout 10 --max-time 180 \
         "https://github.com/XTLS/Xray-core/releases/download/v$ver/Xray-linux-$arch.zip" -o "$stage/core.zip"
+    if [[ $sha == dgst ]]; then
+        curl -fLsS --retry 2 --connect-timeout 10 --max-time 30 \
+            "https://github.com/XTLS/Xray-core/releases/download/v$ver/Xray-linux-$arch.zip.dgst" -o "$stage/core.dgst"
+        sha=$(python3 - "$stage/core.dgst" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+data = Path(sys.argv[1]).read_text()
+matches = re.findall(r"^SHA(?:2-)?256=\s*([0-9a-fA-F]{64})\s*$", data, re.MULTILINE | re.IGNORECASE)
+if len(matches) != 1:
+    sys.exit("官方 .dgst 文件中缺少唯一有效的 SHA-256。")
+print(matches[0].lower())
+PY
+)
+    fi
     printf '%s  %s\n' "$sha" "$stage/core.zip" | sha256sum -c -
     unzip -p "$stage/core.zip" xray > "$dst"
     chmod 0755 "$dst"
@@ -249,6 +307,85 @@ upgrade_instance() {
     die "已恢复原程序，但服务仍未就绪。请查看 journalctl -u $svc。"
 }
 
+install_xray() (
+    # 在取得锁之后再次检查，兼容另一次安装刚刚完成的情况。
+    if [[ -x "$old_bin" ]]; then
+        echo "xray 已安装。需要更新版本时请选择 1 或 4。"
+        return
+    fi
+    [[ ! -e "$old_bin" && ! -L "$old_bin" ]] || die "$old_bin 已存在，请检查该文件。"
+    primary_unit=/etc/systemd/system/xray.service
+    load_state=$(systemctl show -p LoadState --value xray.service) || true
+    case "$load_state" in
+        loaded) create_unit=false ;;
+        not-found) create_unit=true ;;
+        *) die "xray.service 状态为 ${load_state:-未知}，请检查 systemd。" ;;
+    esac
+    if "$create_unit"; then
+        [[ ! -e "$primary_unit" && ! -L "$primary_unit" ]] || die "$primary_unit 已存在，请检查该文件。"
+    fi
+
+    release_info=$(release_details "$install_version")
+    read -r target_version asset_sha <<< "$release_info"
+    echo "首次安装 xray $target_version"
+    download_core "$target_version" "$stage/xray" "$asset_sha"
+
+    created=()
+    own_dir=false
+    installed_unit=false
+    undo_install() {
+        local rc=$?
+        if (( rc != 0 )); then
+            if "$installed_unit"; then systemctl disable xray.service >/dev/null 2>&1 || true; fi
+            if (( ${#created[@]} )); then rm -f -- "${created[@]}"; fi
+            if "$own_dir"; then rmdir "$old_conf" 2>/dev/null || true; fi
+            if "$installed_unit"; then systemctl daemon-reload || true; fi
+        fi
+    }
+    trap undo_install EXIT
+    if [[ ! -d "$old_conf" ]]; then
+        mkdir -p /usr/local/etc
+        mkdir -m 0755 "$old_conf"
+        own_dir=true
+    fi
+    created+=("$old_bin")
+    install -m 0755 "$stage/xray" "$old_bin"
+    if "$create_unit"; then
+        asset_setting=$(python3 -c 'import json, sys; print(json.dumps("XRAY_LOCATION_ASSET=" + sys.argv[1].replace("%", "%%"), ensure_ascii=False))' "$old_geo")
+        cat >"$stage/xray.service" <<EOF
+[Unit]
+Description=Xray Service
+Wants=network-online.target
+After=network-online.target
+ConditionPathExistsGlob=$old_conf/*.json
+
+[Service]
+Type=simple
+User=root
+Environment=$asset_setting
+ExecStart=$old_bin run -confdir $old_conf
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        created+=("$primary_unit")
+        install -m 0644 "$stage/xray.service" "$primary_unit"
+        installed_unit=true
+        systemctl daemon-reload
+        systemctl enable xray.service
+        echo "xray.service 已创建并启用开机自启。"
+    else
+        echo "使用已有 xray.service，可用 systemctl cat xray 查看配置。"
+    fi
+    echo "xray $target_version 已安装到 $old_bin。"
+    echo "将自己的配置放入 $old_conf，准备好配置引用的 Geo 数据，校验通过后执行 systemctl start xray。"
+)
+
 # 首次创建第二实例。
 install_new() (
     if systemctl cat xray-new.service >/dev/null 2>&1; then
@@ -278,8 +415,13 @@ import json, subprocess, sys
 source, output, offset = sys.argv[1:]
 if not offset.isascii() or not offset.isdigit() or not 1 <= int(offset) <= 65534:
     sys.exit("XRAY_PORT_OFFSET 必须是 1～65534 的整数")
-with open(source) as f:
-    config = json.load(f)
+try:
+    with open(source) as f:
+        config = json.load(f)
+except (OSError, ValueError) as exc:
+    sys.exit(f"无法读取主实例配置 {source}：{exc}")
+if not isinstance(config, dict) or not isinstance(config.get("inbounds"), list):
+    sys.exit(f"{source} 缺少 inbounds 列表。请先填写主实例的 REALITY 配置，再安装 xray-new。")
 items = [i for i in config["inbounds"] if i.get("streamSettings", {}).get("security") == "reality"]
 if not items:
     sys.exit("旧配置没有 REALITY 入站")
@@ -351,10 +493,11 @@ EOF
 case "$action" in
     --upgrade-xray) upgrade_instance "$old_ver" ;;
     --upgrade-latest)
-        release_info=$(latest_release)
+        release_info=$(release_details)
         read -r target_version asset_sha <<< "$release_info"
         upgrade_instance "$target_version" "$asset_sha"
         ;;
     --install-new-only) install_new ;;
     --install-new) upgrade_instance "$old_ver"; install_new ;;
+    --install-xray) install_xray ;;
 esac
